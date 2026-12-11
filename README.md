@@ -67,6 +67,14 @@ Flask + ECharts 的 Web 看板，直接扫描 `data/` 目录下的 Pareto Excel�
 
 ## 数据目录约定
 
+数据统一存放在**程序所在目录**下的 `data/`，不存在会自动创建：
+
+- 打包成 exe 后 = exe 旁边的 `data/`（用 `sys.executable` 推目录，避开 PyInstaller
+  临时解包目录 `_MEIxxxxxx`）；
+- 源码运行时 = 项目根目录下的 `data/`；
+- macOS / Windows 10 通用。要改位置就设环境变量 `DASHBOARD_DATA_DIR`
+  （看板进程和采集进程必须设成同一个）。
+
 ```
 data/
   hourly/
@@ -120,6 +128,86 @@ data/
 > 窗口基准是机器当前时间，所以自测依赖 `data/` 里的演示数据覆盖当前那个 24 小时 /
 > 7 天窗口 —— 放旧了第一段就会红（脚本会直说是数据旧了，让先跑 `data_generator.py`）。
 
+## 离线授权
+
+看板与内部「激活码生成器」组成一套**纯离线**授权体系，不依赖任何联网校验。
+
+### 设计要点
+
+- **不生成明文授权文件**：真正的授权状态藏在用户看不到的地方 ——
+  Windows 写注册表 `HKCU\Software\PerformanceDashboard\License`，macOS / Linux
+  写隐藏目录（`~/Library/Application Support/...` / `~/.local/share/...`）。
+  前端 `localStorage` 只是展示镜像，清浏览器缓存**不能**重置去重与时间水位。
+- **Ed25519 非对称签名**：客户端只内嵌公钥（`licensing/_keys.py`，只能验签）；
+  私钥只在内部生成器机器上，签发出激活码后再交给客户。
+- **只存剩余额度 + 时间水位**，不存到期日期。结算时取
+  `max(墙钟差, 单调时钟差)` 扣减额度，额度**只减不增**。
+- **防时间作弊**：回拨超过 1 小时不退还额度并记一次异常；单次快进超过 30 天记一次异常；
+  异常累计 3 次冻结授权，需输入新激活码恢复（新码可解冻 / 续费）。
+- **同码不可重复激活**：已用 `code_id` 落在隐藏状态里，重复提交返回 E004，不重复累加。
+- **换机失效**：状态里保存机器码，与当前机器不符时按新机器重建，旧码返回 E003。
+
+### 激活流程
+
+1. 客户打开看板，右上角显示「未激活」，点「🔑 激活」看到**本机机器码**；
+2. 客户把机器码发给授权方；
+3. 授权方在内部用生成器 `tools/keygen_gui.py` 输入机器码 + 天数，生成 `AC-` 开头的激活码；
+4. 客户粘贴激活码 → 激活 / 续费。授权可用时 `/api/data` 返回数据，否则数据整体置空。
+
+### 接口
+
+| 接口 | 说明 |
+|------|------|
+| `GET /api/license/status` | 授权状态（state / 剩余时长 / 机器码 / anomaly / frozen） |
+| `POST /api/license/activate` | 提交 `{"code": "AC-..."}`，激活或续费 |
+
+### 错误码
+
+| 码 | 含义 |
+|----|------|
+| E001 | 激活码格式不正确 |
+| E002 | 激活码无效（验签失败 / 被改动） |
+| E003 | 与当前机器不匹配 |
+| E004 | 该激活码已在本机使用 |
+| E005 | 超过使用有效期 |
+| E006 | 授权信息损坏 |
+| E007 | 系统时间异常，授权暂停 |
+| E008 | 激活码版本过新 |
+| E009 | 无法写入授权信息 |
+
+### 移植到其他工程
+
+授权模块是纯 Python，可直接复制 `licensing/` 目录复用。其他工程只需要**一个判断**：
+
+```python
+from licensing import LicenseEngine, HiddenOsStore
+
+engine = LicenseEngine(HiddenOsStore("YourApp"))
+if engine.is_expired():
+    ...   # 未激活 / 过期 / 冻结：关闭功能
+else:
+    ...   # 正常使用
+```
+
+存储后端是 `load()/save()` 两个方法的接口（`licensing/store.py`），可接数据库、Redis 等。
+依赖仅标准库 + `cryptography`。
+
+> 私钥 `keys/private_key.hex` 已在 `.gitignore` 中，**禁止提交仓库或打包进客户端**；
+> 生成器 exe 运行时通过环境变量 `LICENSE_PRIVATE_KEY_HEX` 或 exe 旁的
+> `keys/private_key.hex` 读取私钥。
+
+### 构建两个 exe
+
+CI（`.github/workflows/build.yml`）在 Windows 上产出：
+
+- `Performance Dashboard.exe`：看板客户端（含界面、静态资源、`licensing` 公钥）；
+- `LicenseKeygen.exe`：内部激活码生成器（仅内网使用，**不含私钥**）。
+
+### 测试旁路（仅源码模式）
+
+CI / 自测起子进程时可设 `DASHBOARD_LICENSE_DISABLED=1` 跳过授权拦截；
+**打包成 exe 后该变量一律忽略**（`sys.frozen` 为真），不会成为客户端后门。
+
 ## 文件说明
 
 ```
@@ -128,4 +216,7 @@ templates/index.html   前端：看板页面（ECharts 走本地 static，内网
 selftest.py            自测脚本
 data_generator.py      造演示数据的工具（可选，与看板运行无关）
 alarm_pool.json        演示用 Tag 池
+licensing/             离线授权核心库（可移植；只含公钥）
+tools/keygen_gui.py    内部激活码生成器（持有私钥，仅内网使用）
+test_licensing.py      授权核心库测试 / 验收用例
 ```

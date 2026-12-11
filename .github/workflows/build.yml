@@ -41,22 +41,33 @@ jobs:
       - name: Smoke test
         run: |
           python -c "import app; print('DATA_DIR  =', app.DATA_DIR); print('templates =', app.app.template_folder); print('static    =', app.app.static_folder)"
+          python -c "import licensing; print('licensing OK, public key =', licensing.PUBLIC_KEY_HEX[:16], '...')"
 
-      # - name: Run selftest
-      #   run: python selftest.py
+      # 注：本地回归测试脚本不纳入产物构建——不在此运行，也不打进 exe。
+      # PyInstaller 仅跟随入口脚本的 import 分析，测试脚本不在 import 链上，故不会进入产物。
 
       # 单行写完：PowerShell 的行尾反引号续行一旦带上尾随空格就断，很难查
-      - name: Build EXE with PyInstaller
+      # 看板客户端：界面 + 静态资源 + licensing（公钥内嵌在 licensing/_keys.py）
+      - name: Build Dashboard EXE with PyInstaller
         run: pyinstaller --onefile --console --noconfirm --name "Performance Dashboard" --icon favicon.ico --add-data "templates;templates" --add-data "static;static" --exclude-module fcntl app.py
+
+      # 内部激活码生成器：只打进 licensing，绝不打包私钥。
+      # 私钥由内部机器单独提供（环境变量 LICENSE_PRIVATE_KEY_HEX 或 exe 旁的 keys/private_key.hex）。
+      - name: Build Keygen EXE with PyInstaller
+        run: pyinstaller --onefile --windowed --noconfirm --name "LicenseKeygen" --icon favicon.ico --exclude-module fcntl tools/keygen_gui.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: performance-dashboard
-          path: dist/Performance Dashboard.exe
+          path: |
+            dist/Performance Dashboard.exe
+            dist/LicenseKeygen.exe
 
       - name: Create Release (if tag pushed)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/Performance Dashboard.exe
+          files: |
+            dist/Performance Dashboard.exe
+            dist/LicenseKeygen.exe

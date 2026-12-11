@@ -74,8 +74,9 @@ DOMAIN_PASS = os.environ.get("DNA_PASS") or "#F.h071."
 #     data/daily/   Alarm_YYYYMMDD.xls        Operation_YYYYMMDD.xls
 #     data/hourly/  Alarm_YYYYMMDD_HH00.xls   Operation_YYYYMMDD_HH00.xls
 # 目录从 data_paths 取 —— 那份定义和看板 app.py 共用，两边不可能指岔。
-# 它内部：Windows 用固定路径 C:\Users\Administrator\Desktop\data（不跟 exe 走，
-# 因为打包后 __file__ 指向临时解包目录 _MEIxxxxxx，本来也不能用）；
+# 它内部：数据落在「程序所在目录」下的 data/（打包后即 exe 旁边的 data/，
+# 用 sys.executable 推目录，避开打包后的临时解包目录 _MEIxxxxxx），
+# 不存在会自动创建，macOS / Windows 通用；
 # 要换位置就设环境变量 DASHBOARD_DATA_DIR，两个进程都要设成同一个。
 DIR_DAILY, DIR_HOURLY, LOG_DIR = subdirs()
 DATA_ROOT = data_root()

@@ -167,6 +167,32 @@
   .tt-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   .tt-tip { margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(128, 128, 128, .3); font-size: 11.5px; opacity: .75; }
 
+  /* ---------- 授权状态 ---------- */
+  .lic-badge {
+    font-size: 12px; padding: 6px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface-1);
+    color: var(--text-secondary); white-space: nowrap; max-width: 260px;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .lic-badge.ok   { color: #1f7a3d; border-color: rgba(31, 122, 61, .35); }
+  .lic-badge.warn { color: #a86500; border-color: rgba(168, 101, 0, .35); }
+  .lic-badge.bad  { color: var(--status-critical); border-color: rgba(208, 59, 59, .35); }
+  .lic-field { margin-top: 12px; }
+  .lic-field label { display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
+  .lic-field .machine {
+    width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px; letter-spacing: 1px; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--page); color: var(--text-primary);
+  }
+  .lic-field textarea {
+    width: 100%; min-height: 74px; resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px; line-height: 1.5; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--page); color: var(--text-primary);
+  }
+  .lic-error { color: var(--status-critical); font-size: 12.5px; margin-top: 8px; }
+  .lic-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
   @media (max-width: 1080px) {
     .grid-2 { grid-template-columns: 1fr; }
     .topbar { flex-wrap: wrap; }
@@ -183,8 +209,10 @@
       <div class="sub" id="meta-line">数据加载中…</div>
     </div>
     <div class="actions">
+      <span class="lic-badge" id="lic-badge" title="授权状态">授权：—</span>
       <button id="btn-refresh" type="button">↻ 刷新</button>
       <button id="btn-theme" type="button" title="切换深/浅色">◐ 主题</button>
+      <button id="btn-activate" type="button" class="btn-primary">🔑 激活</button>
     </div>
   </div>
 
@@ -281,6 +309,28 @@
       <div><span>占比</span><b id="modal-pct">—</b></div>
     </div>
     <div class="m-tip">点击下方按钮可下载该时段该类事件的全部原始明细（含该 Tag 的所有记录）。</div>
+  </div>
+</div>
+
+<!-- 软件激活弹窗 -->
+<div class="modal-mask hidden" id="license-mask">
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="m-head">
+      <h4>软件激活</h4>
+      <button type="button" class="m-close" id="license-close" aria-label="关闭">✕</button>
+    </div>
+    <div class="lic-field">
+      <label>本机机器码（发给授权方获取激活码）</label>
+      <input class="machine" id="license-machine" type="text" readonly value="">
+    </div>
+    <div class="lic-field">
+      <label>激活码</label>
+      <textarea id="license-code" placeholder="粘贴 AC- 开头的激活码，支持分段 / 带连字符"></textarea>
+    </div>
+    <div class="lic-error hidden" id="license-error"></div>
+    <div class="lic-actions">
+      <button type="button" id="license-submit" class="btn-primary">激活</button>
+    </div>
   </div>
 </div>
 
@@ -709,14 +759,114 @@
 
   $('btn-refresh').addEventListener('click', load);
 
+  // ---------- 离线授权 ----------
+  var licState = null;
+
+  function setLicBadge(lic) {
+    var badge = $('lic-badge');
+    if (!badge || !lic) { return; }
+    var text, cls;
+    if (lic.state === 'valid') {
+      text = '授权有效 · 剩余 ' + lic.remaining_text; cls = 'ok';
+    } else if (lic.state === 'expiring') {
+      text = '临期 · 剩余 ' + lic.remaining_text; cls = 'warn';
+    } else if (lic.state === 'frozen') {
+      text = '授权暂停（时间异常）'; cls = 'bad';
+    } else if (lic.state === 'expired') {
+      text = '已过期'; cls = 'bad';
+    } else {
+      text = '未激活'; cls = 'bad';
+    }
+    badge.textContent = text;
+    badge.className = 'lic-badge ' + cls;
+  }
+
+  function refreshLicense() {
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', '/api/license/status?_=' + new Date().getTime(), true);
+    try { xhr.overrideMimeType('text/plain; charset=utf-8'); } catch (e) { /* noop */ }
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) { return; }
+      if (xhr.status < 200 || xhr.status >= 300) { return; }
+      try {
+        var j = JSON.parse(xhr.responseText);
+        if (j && j.ok && j.license) { licState = j.license; setLicBadge(j.license); }
+      } catch (e) { /* noop */ }
+    };
+    xhr.send();
+  }
+
+  function showLicError(msg) {
+    var el = $('license-error');
+    if (!el) { return; }
+    el.textContent = msg;
+    el.classList.remove('hidden');
+  }
+
+  function openLicenseModal() {
+    $('license-error').classList.add('hidden');
+    refreshLicense();
+    if (licState && licState.machine) { $('license-machine').value = licState.machine; }
+    $('license-mask').classList.remove('hidden');
+    $('license-code').focus();
+  }
+
+  function hideLicenseModal() { $('license-mask').classList.add('hidden'); }
+
+  function submitLicense() {
+    var code = ($('license-code').value || '').trim();
+    if (!code) { showLicError('请粘贴激活码'); return; }
+    var btn = $('license-submit');
+    btn.disabled = true;
+    btn.textContent = '激活中…';
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/license/activate', true);
+    xhr.setRequestHeader('Content-Type', 'application/json; charset=utf-8');
+    try { xhr.overrideMimeType('text/plain; charset=utf-8'); } catch (e) { /* noop */ }
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) { return; }
+      btn.disabled = false;
+      btn.textContent = '激活';
+      var j = null;
+      try { j = JSON.parse(xhr.responseText); } catch (e) { /* noop */ }
+      if (j && j.ok) {
+        licState = j.license;
+        setLicBadge(j.license);
+        $('license-code').value = '';
+        hideLicenseModal();
+        toast('激活成功 · 剩余 ' + j.license.remaining_text);
+        load();
+      } else {
+        showLicError((j && j.message) || ('激活失败：HTTP ' + xhr.status));
+      }
+    };
+    xhr.onerror = function () {
+      btn.disabled = false;
+      btn.textContent = '激活';
+      showLicError('网络错误，请确认服务在运行');
+    };
+    xhr.send(JSON.stringify({ code: code }));
+  }
+
+  $('btn-activate').addEventListener('click', openLicenseModal);
+  $('license-close').addEventListener('click', hideLicenseModal);
+  $('license-submit').addEventListener('click', submitLicense);
+  $('license-mask').addEventListener('click', function (e) {
+    if (e.target === $('license-mask')) { hideLicenseModal(); }
+  });
+  $('license-code').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { submitLicense(); }
+  });
+
   (function initTheme() {
     var saved = null;
     try { saved = localStorage.getItem('valmet-theme'); } catch (e) { /* noop */ }
     if (saved) { applyTheme(saved, false); }
   })();
 
+  refreshLicense();
   load();
-  setInterval(load, 5 * 60 * 1000);   // 每 5 分钟自动刷新
+  setInterval(function () { refreshLicense(); load(); }, 5 * 60 * 1000);   // 每 5 分钟自动刷新
 
   // 便于调试 / 自测
   window.dashboard = { state: state, render: render, load: load, tokens: tokens, triggerDownload: triggerDownload };

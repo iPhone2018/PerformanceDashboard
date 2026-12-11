@@ -71,7 +71,11 @@ def read_source(path: str) -> tuple[pd.DataFrame, datetime]:
 
     start = None
     for i in range(min(len(raw), 12)):
-        m = re.search(r"Start:\s*(\d{4})/(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})", str(raw.iat[i, 1]))
+        # 兼容两种合法版式（与 app.py 的 START_TIME_RE 对齐）：
+        #   * 同格：r?c2 = "Start:  2026/12/10 15:00:00"
+        #   * 分列：r?c1 = "Start:"、r?c2 = "2026/12/10 15:00:00"（采集脚本/演示数据）
+        head = f"{raw.iat[i, 0]} {raw.iat[i, 1]}"
+        m = re.search(r"Start:\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})[\sT]+(\d{1,2}):(\d{2})", head)
         if m:
             start = datetime(*[int(x) for x in m.groups()])
             break
@@ -150,7 +154,8 @@ def stop_server(proc: subprocess.Popen) -> None:
 
 def start_server(data_dir: str | None, port: int) -> subprocess.Popen:
     expected = os.path.realpath(data_dir or os.path.join(BASE_DIR, "data"))
-    env = dict(os.environ, PORT=str(port), PYTHONUNBUFFERED="1", DASHBOARD_DATA_DIR=expected)
+    env = dict(os.environ, PORT=str(port), PYTHONUNBUFFERED="1", DASHBOARD_DATA_DIR=expected,
+               DASHBOARD_LICENSE_DISABLED="1")
     proc = subprocess.Popen([sys.executable, os.path.join(BASE_DIR, "app.py")],
                             cwd=BASE_DIR, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -426,7 +431,10 @@ def run_missing_data_checks() -> None:
     os.makedirs(hourly_dir)
     os.makedirs(daily_dir)
 
-    anchor = datetime(2026, 3, 10, 12, 0)
+    # 窗口按「机器当前时间」定（见 app.window_anchors）：24h 末点 = 最后一个走完的整点，
+    # 日报末点 = 昨天。夹具必须落在当前窗口内，否则整段数据都在窗外，断言无意义。
+    _now = datetime.now()
+    anchor = _now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
     slots = [anchor - timedelta(hours=i) for i in range(23, -1, -1)]      # 旧 → 新
     no_file = [slots[4], slots[5], slots[16]]       # 两个连续 + 一个孤立
     no_alarm_file = slots[9]                        # 只有 Operation 文件
@@ -444,7 +452,7 @@ def run_missing_data_checks() -> None:
         write_pareto(os.path.join(hourly_dir, f"Operation_{slot:%Y%m%d_%H%M}.xlsx"), "Operation", slot,
                      [] if slot == empty_file else [("OP-A", 7)])
 
-    day_anchor = date(2026, 3, 10)
+    day_anchor = _now.date() - timedelta(days=1)
     days = [day_anchor - timedelta(days=i) for i in range(6, -1, -1)]
     day_no_file = [days[1], days[3]]
     day_empty = days[5]
@@ -504,7 +512,7 @@ def run_missing_data_checks() -> None:
               day_meta["missing"] == [day_labels[days.index(x)] for x in day_no_file])
         check("缺天：空文件单独标记", day_meta["empty"] == [day_labels[days.index(day_empty)]])
         check("缺天：7 天趋势仍有 7 个位置（不塌缩）", len(day["labels"]) == 7)
-        check("缺天：提示文案正确", "缺 2 个天" in day_meta["quality"], day_meta["quality"])
+        check("缺天：提示文案正确", "缺 2 天" in day_meta["quality"], day_meta["quality"])
 
         key_missing = f"{no_file[0]:%Y%m%d%H}"
         status, _, _ = http_get(f"/api/download/hour?key={key_missing}", base)
@@ -544,8 +552,9 @@ def run_missing_data_checks() -> None:
     half_root = tempfile.mkdtemp(prefix="dash-half-")
     os.makedirs(os.path.join(half_root, "data", "hourly"))
     os.makedirs(os.path.join(half_root, "data", "daily"))
-    write_pareto(os.path.join(half_root, "data", "daily", "Alarm_20260310.xlsx"),
-                 "Alarm", datetime(2026, 3, 10), [("AL-A", 9)])
+    _yday = datetime.now().date() - timedelta(days=1)
+    write_pareto(os.path.join(half_root, "data", "daily", f"Alarm_{_yday:%Y%m%d}.xlsx"),
+                 "Alarm", datetime.combine(_yday, datetime.min.time()), [("AL-A", 9)])
     port = free_port()
     base = f"http://127.0.0.1:{port}"
     proc = start_server(os.path.join(half_root, "data"), port)
@@ -555,9 +564,14 @@ def run_missing_data_checks() -> None:
         check("没有任何小时文件：仍然 ok=true（只有 24 小时那侧空）", d["ok"] is True)
         check("没有任何小时文件：提示条说明原因",
               "data/hourly" in d["meta"]["hour_window"]["quality"], d["meta"]["hour_window"]["quality"])
-        check("没有任何小时文件：24 小时趋势为空数组而不是报错", d["hour"]["labels"] == [])
-        check("没有任何小时文件：口径说明可读（不出现 0/0）",
-              "未找到小时文件" in d["charts"][0]["note"], d["charts"][0]["note"])
+        # 窗口按当前时间定、格子恒定 24（见 app.py 注释）：没有任何小时文件时
+        # 不是空数组，而是 24 个位置全断线（None），且不报错。
+        check("没有任何小时文件：24 小时趋势恒定 24 格且全断线（不塌缩、不报错）",
+              len(d["hour"]["labels"]) == 24 and all(x is None for x in d["hour"]["op"]),
+              f'labels={len(d["hour"]["labels"])} op={d["hour"]["op"]}')
+        check("没有任何小时文件：口径说明可读（0/24 覆盖，不出现 0/0）",
+              "0/24" in d["charts"][0]["note"] and "0/0" not in d["charts"][0]["note"],
+              d["charts"][0]["note"])
         check("天数据照常出数", d["charts"][3]["total"] == 9, str(d["charts"][3]["total"]))
     finally:
         stop_server(proc)

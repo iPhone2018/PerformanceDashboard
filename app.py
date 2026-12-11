@@ -35,6 +35,7 @@ import pandas as pd
 from flask import Flask, jsonify, make_response, render_template, request
 
 from data_paths import ENV_VAR, data_root, describe
+from licensing import HiddenOsStore, LicenseEngine, LicenseError
 
 # 输出强制 UTF-8。Windows 英文系统的控制台和重定向都是 cp1252，打印中文会直接
 # UnicodeEncodeError 崩掉 —— 启动阶段就崩，页面根本起不来。放在任何 print 之前。
@@ -128,6 +129,21 @@ app = Flask(
 )
 app.json.ensure_ascii = False  # 接口返回中文而不是 \uXXXX
 app.config["TEMPLATES_AUTO_RELOAD"] = True  # 改完模板刷新页面即可生效
+
+# ---------------------------------------------------------------------------
+# 离线授权
+# ---------------------------------------------------------------------------
+# 真正的授权状态藏在用户看不到的地方（Windows 注册表 HKCU / macOS 隐藏目录），
+# 前端 localStorage 只是展示镜像，清浏览器缓存无法重置去重与时间水位。
+# 全局单例：引擎内部持有单调时钟基线，跨请求复用才能兜住“运行中回拨”。
+license_engine = LicenseEngine(HiddenOsStore("PerformanceDashboard"))
+
+# 仅“源码模式”可用的测试旁路：CI / selftest 起子进程时设置该环境变量即可跳过授权拦截。
+# 打包成 exe 后 sys.frozen 为 True，此旁路一律忽略 —— 避免它变成客户端可被利用的后门。
+LICENSE_BYPASS = (
+    os.environ.get("DASHBOARD_LICENSE_DISABLED") == "1"
+    and not getattr(sys, "frozen", False)
+)
 
 
 # ---------------------------------------------------------------------------
@@ -693,9 +709,60 @@ def index():
     return render_template("index.html")
 
 
+# ---------------------------------------------------------------------------
+# 二、离线授权接口
+# ---------------------------------------------------------------------------
+def _license_view() -> dict:
+    """给前端的授权视图：状态 + 展示用机器码。"""
+    return license_engine.status()
+
+
+@app.route("/api/license/status")
+def license_status():
+    try:
+        return jsonify({"ok": True, "license": _license_view()})
+    except LicenseError as exc:
+        return jsonify({"ok": False, "code": exc.code, "message": exc.message}), 200
+
+
+@app.route("/api/license/activate", methods=["POST"])
+def license_activate():
+    """激活 / 续费。业务错误也用 200 返回，由前端按 code 展示中文文案。"""
+    payload = request.get_json(silent=True) or {}
+    code = (payload.get("code") or request.form.get("code") or "").strip()
+    if not code:
+        return jsonify({"ok": False, "code": "E001",
+                        "message": "请输入激活码"}), 200
+    try:
+        status = license_engine.activate(code)
+    except LicenseError as exc:
+        return jsonify({"ok": False, "code": exc.code, "message": exc.message}), 200
+    return jsonify({"ok": True, "license": status})
+
+
 @app.route("/api/data")
 def api_data():
-    return jsonify(build_dashboard())
+    # 授权不可用（未激活 / 过期 / 冻结）时，数据整体置空，避免把内容泄露给未授权机器。
+    license_info = _license_view()
+    if not LICENSE_BYPASS and not license_info["usable"]:
+        if license_info["state"] == "unlicensed":
+            message = "尚未激活，请点击右上角「激活」输入激活码后查看数据。"
+        elif license_info["state"] == "frozen":
+            message = "检测到系统时间异常，授权已暂停，请输入新的激活码恢复。"
+        else:
+            message = "授权已过期，请输入新的激活码续期后查看数据。"
+        return jsonify({
+            "ok": False,
+            "licensed": False,
+            "license_state": license_info["state"],
+            "license": license_info,
+            "message": message,
+        })
+
+    data = build_dashboard()
+    data["licensed"] = True
+    data["license"] = license_info
+    return jsonify(data)
 
 
 @app.route("/api/download/hour")
