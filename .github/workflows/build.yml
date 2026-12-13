@@ -66,6 +66,9 @@ jobs:
           if (-not (Test-Path "dist/LicenseKeygen.exe")) { throw "LicenseKeygen.exe 未生成" }
 
       - name: Upload artifact
+        # Actions 产物配额满时会直接失败（配额按 6-12 小时重算），
+        # 不能让这一步挡住后续的 Release 上传，故允许失败。
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: performance-dashboard
