@@ -259,27 +259,71 @@ XLS_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 # cookieless 会话段：标准是 (S(xxx))；个别部署/网关会派发形如 ($xxx) 的单层段。
 # 两种都兼容，避免“明明拿到了会话却报没拿到”。
 RE_SESSION = re.compile(r"\((?:S\([^)]+\)|[^()/]+)\)")
-# 报表头的时间有两种写法，都要认：
+# 报表头的时间有好几种写法，都要认（服务器的区域设置会随部署/系统语言变）：
 #   * 手工导出的样张（报警/9.20.xls）：2026/9/20 8:00:00        年在前、24 小时制
-#   * ExcelPreview.aspx 导出的：      10/10/2026 12:00:00 AM    月在前、12 小时制
-# 后者和页面上报表头显示的格式一致（Start: 10/10/2026 10:41:25 A）。
+#   * 早期 ExcelPreview.aspx 导出：   10/10/2026 12:00:00 AM    月在前、12 小时制
+#   * 现在这台服务器导出：            13/12/2026 00:00:00       日在前、24 小时制、无 AM/PM
+# 最后一种（日/月/年前后只有两段数字、且无 AM/PM）是这次采集失败的根因：
+# 老正则要求「年在前 4 位」或「必须带 AM/PM」，它两边都不满足，于是读不出 Start。
 RE_DATE_YMD = re.compile(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
-RE_DATE_MDY = re.compile(
-    r"(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP])\.?\s*M\.?", re.I)
+# 斜杠日期：a/b/yyyy [H:MM[:SS]] [AM|PM]，时间与 AM/PM 都可缺省。
+RE_DATE_SLASH = re.compile(
+    r"(\d{1,2})/(\d{1,2})/(\d{4})"
+    r"(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?"
+    r"(?:\s*([AP])\.?\s*M\.?)?", re.I)
 
 
-def parse_dt(text: str):
-    """把报表头里的一段文本解析成 datetime，两种版式都认。"""
+def parse_dt_all(text: str):
+    """把报表头里的一段文本解析成「可能的 datetime 列表」，各种版式都认。
+
+    * YMD：2026/9/20 8:00:00 —— 唯一，直接返回一个。
+    * 斜杠日期 a/b/yyyy [H:MM[:SS]] [AM|PM]：
+        - a 或 b 有一个 > 12 时，就能确定谁是天：a>12 → 日在前（DMY），b>12 → 月在前（MDY）。
+        - 带 AM/PM 时按旧习惯当作「月在前」（MDY）。
+        - 两段都 ≤ 12 且无 AM/PM 时无法仅凭字符串判定（如 05/12/2026），
+          两种解读都给出，交给调用方按期望时间段挑最接近的那个。
+    """
+    out: list[datetime.datetime] = []
     m = RE_DATE_YMD.search(text)
     if m:
         y, mo, d, h, mi, s = m.groups()
-        return datetime.datetime(int(y), int(mo), int(d), int(h), int(mi), int(s or 0))
-    m = RE_DATE_MDY.search(text)
-    if m:
-        mo, d, y, h, mi, s, ap = m.groups()
-        hour = int(h) % 12 + (12 if ap.upper() == "P" else 0)   # 12 AM -> 0 点，12 PM -> 12 点
-        return datetime.datetime(int(y), int(mo), int(d), hour, int(mi), int(s or 0))
-    return None
+        try:
+            out.append(datetime.datetime(int(y), int(mo), int(d), int(h), int(mi), int(s or 0)))
+        except ValueError:
+            pass
+        return out
+    m = RE_DATE_SLASH.search(text)
+    if not m:
+        return out
+    a, b, y, h, mi, s, ap = m.groups()
+    a, b, y = int(a), int(b), int(y)
+    hour = int(h) if h is not None else 0
+    minute = int(mi) if mi is not None else 0
+    second = int(s) if s is not None else 0
+    if ap:
+        hour = hour % 12 + (12 if ap.upper() == "P" else 0)   # 12 AM -> 0 点，12 PM -> 12 点
+    if a > 12 >= b:
+        orders = [(b, a)]            # DMY：月=b, 日=a
+    elif b > 12 >= a:
+        orders = [(a, b)]            # MDY：月=a, 日=b
+    elif ap:
+        orders = [(a, b)]            # 有 AM/PM 沿用旧习惯：月在前
+    else:
+        orders = [(a, b), (b, a)]    # 无 AM/PM 且都 ≤12：两种都试
+    for month, day in orders:
+        try:
+            dt = datetime.datetime(y, month, day, hour, minute, second)
+        except ValueError:
+            continue
+        if dt not in out:
+            out.append(dt)
+    return out
+
+
+def parse_dt(text: str):
+    """返回最可能的 datetime（解析不出返回 None）。需要消歧的调用方用 parse_dt_all。"""
+    candidates = parse_dt_all(text)
+    return candidates[0] if candidates else None
 
 log = logging.getLogger("dna")
 
@@ -498,13 +542,24 @@ def sheet_head_text(sheet, rows=12, cols=8) -> str:
     return "\n".join(lines)
 
 
-def _scan_sheet(sheet):
+def _scan_sheet(sheet, expect_start=None, expect_end=None):
     """在一张工作表里找 Start / End 时间。
 
     不猜固定格子 —— 手工导出的样张和程序导出的版式未必一致（吃过这个亏）。
     扫前 15 行找 'Start:' / 'End:' 标签，取它右边最多 3 格里第一个像日期的值；
     万一标签也没有，就退化成「表头里按顺序出现的第 1、2 个日期」。
+
+    expect_start / expect_end 用于消歧：当日期是「日/月」都 ≤12 的无 AM/PM 版式时，
+    同一串数字有两种解读，用请求的期望时间段挑最接近的那个，避免日/月搞反。
     """
+
+    def _pick(candidates, expect):
+        if not candidates:
+            return None
+        if expect is None:
+            return candidates[0]
+        return min(candidates, key=lambda dt: abs((dt - expect).total_seconds()))
+
     found: dict[str, datetime.datetime] = {}
     seen: list[datetime.datetime] = []
     for r in range(min(sheet.nrows, 15)):
@@ -513,13 +568,13 @@ def _scan_sheet(sheet):
             parsed = parse_dt(text)
             if parsed is not None and len(seen) < 2:
                 seen.append(parsed)
-            for key in ("start", "end"):
+            for key, expect in (("start", expect_start), ("end", expect_end)):
                 if key in found or not text.strip().lower().startswith(key + ":"):
                     continue
                 for c2 in range(c, min(sheet.ncols, c + 4)):
-                    parsed2 = parse_dt(_cell_text(sheet, r, c2))
-                    if parsed2 is not None:
-                        found[key] = parsed2
+                    candidates = parse_dt_all(_cell_text(sheet, r, c2))
+                    if candidates:
+                        found[key] = _pick(candidates, expect)
                         break
     if len(seen) >= 2:
         found.setdefault("start", seen[0])
@@ -552,10 +607,11 @@ def first_detail_type(sheet) -> str | None:
     return None
 
 
-def read_report_range(data: bytes):
+def read_report_range(data: bytes, expect_start=None, expect_end=None):
     """从 .xls 报表头读回真实时间段，并附带表头文本和明细类型供排错。
 
     不猜固定格子、也不假设只有一张表 —— 逐个工作表扫，谁先扫出 Start 就用谁。
+    expect_start / expect_end 用于在「日/月」歧义时挑最接近期望值的那种解读。
     返回 (start, end, 表头文本, 明细第一行的 Type)。
     """
     import xlrd
@@ -563,7 +619,7 @@ def read_report_range(data: bytes):
     texts = []
     for idx in range(book.nsheets):
         sheet = book.sheet_by_index(idx)
-        start, end = _scan_sheet(sheet)
+        start, end = _scan_sheet(sheet, expect_start, expect_end)
         texts.append(sheet_head_text(sheet))
         if start is not None:
             return start, end, "\n".join(texts), first_detail_type(sheet)
@@ -621,7 +677,7 @@ def fetch_report(sess, report_key: str, start_dt: datetime.datetime,
         head = data[:300].decode("utf-8", "replace")
         raise RuntimeError(f"导出不是 .xls（头 {data[:8].hex()}），响应片段: {head}")
 
-    got_start, got_end, head, detail_type = read_report_range(data)
+    got_start, got_end, head, detail_type = read_report_range(data, start_dt, end_dt)
     if got_start is None:
         # 把表头打进报错里：万一版式又变了，日志本身就能说明问题，不用再猜
         raise RuntimeError("读不出报表头里的 Start。报表头实际内容：\n" + head)
