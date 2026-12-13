@@ -77,7 +77,9 @@ NULL_LOG = _NullLog()
 # 内置默认值：仅在 config.ini 缺失、或对应项为空时兜底
 _DEFAULT_BASE_URL = "http://fh01/dna/DNAreport"
 _DEFAULT_USER = "Administrator"        # 401 的话改成 "fh01\\Administrator"
-_DEFAULT_PASS = "#F.h071."
+# 密码不内置默认值：只从 config.ini 的 [dcs] password（或 DNA_PASS 环境变量）读取，
+# 避免明文密码写进源码 / 打包产物。未配置时采集会明确报错而不是拿空密码去认证。
+_DEFAULT_PASS = ""
 _DEFAULT_REPORT_MAP = {
     "alarm_day": "Users/administrator/Alarm-day",
     "alarm_hour": "Users/administrator/Alarm-hour",
@@ -102,11 +104,12 @@ def _write_default_config(path: str) -> None:
     parser["dcs"] = {
         "base_url": _DEFAULT_BASE_URL,
         "username": _DEFAULT_USER,
-        "password": _DEFAULT_PASS,
+        "password": "",          # 密码不内置默认值，必须由部署方填写
     }
     parser["reports"] = dict(_DEFAULT_REPORT_MAP)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("# DCS 采集配置：修改后重启看板/采集进程生效\n")
+        fh.write("# 注意：password 必须在此填写（或改用 DNA_PASS 环境变量），否则采集无法认证。\n")
         parser.write(fh)
 
 
@@ -253,7 +256,9 @@ BASE_FORM = {
 # =================================================
 
 XLS_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-RE_SESSION = re.compile(r"\(S\([^)]+\)\)")
+# cookieless 会话段：标准是 (S(xxx))；个别部署/网关会派发形如 ($xxx) 的单层段。
+# 两种都兼容，避免“明明拿到了会话却报没拿到”。
+RE_SESSION = re.compile(r"\((?:S\([^)]+\)|[^()/]+)\)")
 # 报表头的时间有两种写法，都要认：
 #   * 手工导出的样张（报警/9.20.xls）：2026/9/20 8:00:00        年在前、24 小时制
 #   * ExcelPreview.aspx 导出的：      10/10/2026 12:00:00 AM    月在前、12 小时制
@@ -358,6 +363,10 @@ def check_same_stem_duplicates():
 
 # ------------------------- 会话与表单 -------------------------
 def make_session():
+    if not DOMAIN_PASS:
+        raise RuntimeError(
+            "未配置 DCS 密码：请在 config.ini 的 [dcs] password 填写，"
+            f"或设置 DNA_PASS 环境变量（当前配置文件：{CONFIG_PATH}）")
     sess = requests.Session()
     sess.auth = HttpNtlmAuth(DOMAIN_USER, DOMAIN_PASS)
     return sess
