@@ -49,12 +49,21 @@ jobs:
       # 单行写完：PowerShell 的行尾反引号续行一旦带上尾随空格就断，很难查
       # 看板客户端：界面 + 静态资源 + licensing（公钥内嵌在 licensing/_keys.py）
       - name: Build Dashboard EXE with PyInstaller
-        run: pyinstaller --onefile --console --noconfirm --name "Performance Dashboard" --icon favicon.ico --add-data "templates;templates" --add-data "static;static" --exclude-module fcntl app.py
+        run: pyinstaller --onefile --console --noconfirm --name "Performance Dashboard" --icon favicon.ico --paths . --add-data "templates;templates" --add-data "static;static" --exclude-module fcntl app.py
 
       # 内部激活码生成器：只打进 licensing，绝不打包私钥。
       # 私钥由内部机器单独提供（环境变量 LICENSE_PRIVATE_KEY_HEX 或 exe 旁的 keys/private_key.hex）。
+      # 注意：入口脚本在 tools/ 下，而 licensing/ 在仓库根。PyInstaller 只把“脚本所在目录”
+      # 加入分析路径，因此必须显式 --paths . ，否则 licensing 不会被打进 exe，
+      # 运行时报 ModuleNotFoundError: No module named 'licensing'。
       - name: Build Keygen EXE with PyInstaller
-        run: pyinstaller --onefile --windowed --noconfirm --name "LicenseKeygen" --icon favicon.ico --exclude-module fcntl tools/keygen_gui.py
+        run: pyinstaller --onefile --windowed --noconfirm --name "LicenseKeygen" --icon favicon.ico --paths . --collect-submodules licensing --hidden-import licensing --exclude-module fcntl tools/keygen_gui.py
+
+      # 打包后校验：必须能从入口脚本的视角导入 licensing，且产物存在
+      - name: Verify Keygen packaging
+        run: |
+          python -c "import sys; sys.path.insert(0, '.'); import licensing; print('licensing import OK')"
+          if (-not (Test-Path "dist/LicenseKeygen.exe")) { throw "LicenseKeygen.exe 未生成" }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

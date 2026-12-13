@@ -2,6 +2,7 @@
 """激活码生成（内部工具用）。持有私钥，用 Ed25519 对载荷签名。"""
 
 import os
+import sys
 from datetime import date
 
 from ._keys import KEY_ID
@@ -29,11 +30,15 @@ def load_private_key(path: str | None = None) -> str:
     if env and env.strip():
         return env.strip()
     here = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        path,
+    # 依次尝试：显式路径 -> 打包后 exe 旁 keys/ -> 源码仓库根 keys/ -> 当前工作目录 keys/
+    candidates = [path]
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.append(os.path.join(exe_dir, "keys", "private_key.hex"))
+    candidates.extend([
         os.path.join(here, "..", "keys", "private_key.hex"),
         os.path.join(os.getcwd(), "keys", "private_key.hex"),
-    ]
+    ])
     for candidate in candidates:
         if candidate and os.path.isfile(candidate):
             with open(candidate, "r", encoding="utf-8") as fh:
