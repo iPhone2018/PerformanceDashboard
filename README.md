@@ -13,6 +13,29 @@ Flask + ECharts 的 Web 看板，直接扫描 `data/` 目录下的 Pareto Excel�
 
 端口可用环境变量覆盖：`PORT=8080 ./venv/bin/python app.py`
 
+## 采集配置（config.ini）
+
+DCS 的域账号、密码、报表服务地址、四张报表路径都放在**程序所在目录**的 `config.ini`：
+
+- 打包后 = exe 所在目录；源码运行 = 项目根目录；
+- 首次运行若不存在会自动生成（内容为内置默认值），之后直接改 ini 并重启进程即可生效；
+- 也可用环境变量 `DASHBOARD_CONFIG` 指定别的配置文件；
+- 模板见 `config.example.ini`；`config.ini` 含明文密码，已在 `.gitignore` 中排除；
+- `DNA_USER` / `DNA_PASS` 环境变量仍优先于 ini 中的账号密码。
+
+```ini
+[dcs]
+base_url = http://fh01/dna/DNAreport
+username = Administrator
+password = 在此填写密码
+
+[reports]
+alarm_day  = Users/administrator/Alarm-day
+alarm_hour = Users/administrator/Alarm-hour
+oper_day   = Users/administrator/Operation-day
+oper_hour  = Users/administrator/Operation-hour
+```
+
 ## 看板内容
 
 | 区域 | 内容 |

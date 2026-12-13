@@ -36,6 +36,7 @@ import sys
 import time
 import glob
 import logging
+import configparser
 import datetime
 import threading
 from html.parser import HTMLParser
@@ -66,9 +67,76 @@ class _NullLog:
 NULL_LOG = _NullLog()
 
 # ===================== 配置区 =====================
-BASE_URL = "http://fh01/dna/DNAreport"
-DOMAIN_USER = os.environ.get("DNA_USER") or "Administrator"   # 401 的话改成 "fh01\\Administrator"
-DOMAIN_PASS = os.environ.get("DNA_PASS") or "#F.h071."
+# 账号、密码、接口地址、报表路径统一放在「程序所在目录」的 config.ini：
+#   * 打包后 = exe 所在目录；源码运行 = 本文件所在目录。
+#   * 首次运行如果不存在，会自动生成一份（内容为下面的内置默认值），
+#     之后直接改 ini 并重启进程即可生效，不需要重新打包。
+#   * 也可用环境变量 DASHBOARD_CONFIG 指向别的配置文件。
+#   * DNA_USER / DNA_PASS 环境变量仍然优先于 ini 里的账号密码（便于临时切换）。
+
+# 内置默认值：仅在 config.ini 缺失、或对应项为空时兜底
+_DEFAULT_BASE_URL = "http://fh01/dna/DNAreport"
+_DEFAULT_USER = "Administrator"        # 401 的话改成 "fh01\\Administrator"
+_DEFAULT_PASS = "#F.h071."
+_DEFAULT_REPORT_MAP = {
+    "alarm_day": "Users/administrator/Alarm-day",
+    "alarm_hour": "Users/administrator/Alarm-hour",
+    "oper_day": "Users/administrator/Operation-day",
+    "oper_hour": "Users/administrator/Operation-hour",
+}
+
+
+def program_dir() -> str:
+    """程序所在目录：打包后取 exe 目录，源码运行取本文件目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def config_path() -> str:
+    return os.environ.get("DASHBOARD_CONFIG") or os.path.join(program_dir(), "config.ini")
+
+
+def _write_default_config(path: str) -> None:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser["dcs"] = {
+        "base_url": _DEFAULT_BASE_URL,
+        "username": _DEFAULT_USER,
+        "password": _DEFAULT_PASS,
+    }
+    parser["reports"] = dict(_DEFAULT_REPORT_MAP)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("# DCS 采集配置：修改后重启看板/采集进程生效\n")
+        parser.write(fh)
+
+
+def load_config(path: str | None = None) -> configparser.ConfigParser:
+    path = path or config_path()
+    if not os.path.isfile(path):
+        try:
+            _write_default_config(path)
+            print(f"[config] 已生成默认配置：{path}", file=sys.stderr)
+        except OSError as exc:          # 程序目录只读时退回内置默认值
+            print(f"[config] 无法生成 {path}（{exc}），使用内置默认值", file=sys.stderr)
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read(path, encoding="utf-8")
+    return parser
+
+
+def _cfg_str(parser: configparser.ConfigParser, section: str, key: str,
+             default: str) -> str:
+    value = parser.get(section, key, fallback="").strip()
+    return value or default
+
+
+CONFIG_PATH = config_path()
+_CONFIG = load_config(CONFIG_PATH)
+
+BASE_URL = _cfg_str(_CONFIG, "dcs", "base_url", _DEFAULT_BASE_URL).rstrip("/")
+DOMAIN_USER = os.environ.get("DNA_USER") or _cfg_str(
+    _CONFIG, "dcs", "username", _DEFAULT_USER)
+DOMAIN_PASS = os.environ.get("DNA_PASS") or _cfg_str(
+    _CONFIG, "dcs", "password", _DEFAULT_PASS)
 
 # 采集产物落到「看板项目的 data/」下这两个子目录里，和看板读的是同一处：
 #     data/daily/   Alarm_YYYYMMDD.xls        Operation_YYYYMMDD.xls
@@ -107,10 +175,8 @@ STATUS = {
 }
 
 REPORT_MAP = {
-    "alarm_day": "Users/administrator/Alarm-day",
-    "alarm_hour": "Users/administrator/Alarm-hour",
-    "oper_day": "Users/administrator/Operation-day",
-    "oper_hour": "Users/administrator/Operation-hour",
+    key: _cfg_str(_CONFIG, "reports", key, default)
+    for key, default in _DEFAULT_REPORT_MAP.items()
 }
 # 每个报表里明细的 Type 应该是什么 —— 用来校验「拿回来的确实是这个报表」
 EXPECTED_TYPE = {

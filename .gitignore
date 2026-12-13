@@ -5,6 +5,9 @@ issuance_ledger.*
 *.pem
 *.key
 
+# ---- 采集配置（含域账号密码）：只保留模板 ----
+config.ini
+
 # ---- Python ----
 __pycache__/
 *.py[cod]
